@@ -56,12 +56,47 @@ pub(crate) fn has_audio(prompt: &[ResponseItemEnvelope]) -> bool {
 
 type Edits = BTreeMap<usize, Vec<usize>>;
 
+// Avoid replacing the entire prefix for each new small tool result.
+// Only use the lower target after crossing the hard limit, and never
+// evict additional user audio, pending uploads or unsampled results.
+const TOOL_AUDIO_TARGET_BYTES: u64 = MAX_HYDRATED_AUDIO_BYTES * 3 / 4;
+
+fn sampling_audio_edits<'a>(
+    items: impl DoubleEndedIterator<Item = &'a ResponseItem> + ExactSizeIterator + Clone,
+    durations: &FileAudioDurations,
+    required: impl Fn(usize) -> bool,
+) -> Edits {
+    let overflow = excess_audio(items.clone(), durations, &required);
+    if overflow.is_empty() {
+        return overflow;
+    }
+    for item in items.clone() {
+        if !matches!(
+            item,
+            ResponseItem::FunctionCallOutput { .. } | ResponseItem::CustomToolCallOutput { .. }
+        ) && item.audio_parts().next().is_some()
+        {
+            return overflow;
+        }
+    }
+    audio_edits_for_budget(items, durations, required, TOOL_AUDIO_TARGET_BYTES)
+}
+
 fn excess_audio<'a>(
     items: impl DoubleEndedIterator<Item = &'a ResponseItem> + ExactSizeIterator + Clone,
     durations: &FileAudioDurations,
     required: impl Fn(usize) -> bool,
 ) -> Edits {
-    let mut remaining = MAX_HYDRATED_AUDIO_BYTES;
+    audio_edits_for_budget(items, durations, required, MAX_HYDRATED_AUDIO_BYTES)
+}
+
+fn audio_edits_for_budget<'a>(
+    items: impl DoubleEndedIterator<Item = &'a ResponseItem> + ExactSizeIterator + Clone,
+    durations: &FileAudioDurations,
+    required: impl Fn(usize) -> bool,
+    budget: u64,
+) -> Edits {
+    let mut remaining = budget;
     let mut edits = Edits::new();
     // Current uploads and unsampled tool results must reach Responses together,
     // even when conservative estimates alone would exclude one of them.
@@ -73,7 +108,7 @@ fn excess_audio<'a>(
             for (part_index, audio) in item.audio_parts().rev() {
                 let cost = durations.responses_samples(audio).saturating_mul(2);
                 // A lone recording is subject to the provider's own validation.
-                if reserve || remaining == MAX_HYDRATED_AUDIO_BYTES || cost <= remaining {
+                if reserve || remaining == budget || cost <= remaining {
                     remaining = remaining.saturating_sub(cost);
                 } else {
                     edits.entry(item_index).or_default().push(part_index);
@@ -225,7 +260,7 @@ impl AudioTrim {
         turn_start: u64,
     ) -> Option<Self> {
         let sampled = sampled_through(history.annotated_items());
-        let projected = excess_audio(
+        let projected = sampling_audio_edits(
             prompt.iter().map(|entry| &entry.item),
             &history.file_audio_durations,
             |i| required_for_turn(&prompt[i], turn_start, sampled),
