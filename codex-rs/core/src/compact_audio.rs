@@ -56,6 +56,53 @@ pub(crate) fn has_audio(prompt: &[ResponseItemEnvelope]) -> bool {
 
 type Edits = BTreeMap<usize, Vec<usize>>;
 
+// As in arazorda/codex@40bf4eb, share the space available to sampled
+// tool audio between recent clips and future calls. Start from the hard
+// limit's exact decisions so extra eviction never displaces a user clip.
+fn sampling_audio_edits<'a>(
+    items: impl DoubleEndedIterator<Item = &'a ResponseItem> + ExactSizeIterator + Clone,
+    durations: &FileAudioDurations,
+    required: impl Fn(usize) -> bool,
+    sampled_tool: impl Fn(usize) -> bool,
+) -> Edits {
+    let mut edits = excess_audio(items.clone(), durations, &required);
+    if !edits.keys().copied().any(&sampled_tool) {
+        return edits;
+    }
+
+    let mut available = MAX_HYDRATED_AUDIO_BYTES;
+    let mut recent = Vec::new();
+    for (i, item) in items.enumerate().rev() {
+        let eligible = sampled_tool(i) && !required(i);
+        let mut removed = edits.get(&i).into_iter().flatten().copied().peekable();
+        for (part, audio) in item.audio_parts().rev() {
+            if removed.next_if_eq(&part).is_some() {
+                continue;
+            }
+            let cost = durations.responses_samples(audio).saturating_mul(2);
+            if eligible {
+                recent.push((i, part, cost));
+            } else {
+                available = available.saturating_sub(cost);
+            }
+        }
+    }
+
+    // Keep a prefix of the newest surviving occurrences, including at
+    // least one if it fit. Don't backfill gaps with older, shorter clips.
+    let mut used = 0_u64;
+    for (rank, (i, part, cost)) in recent.into_iter().enumerate() {
+        used = used.saturating_add(cost);
+        if rank > 0 && used > available / 2 {
+            edits.entry(i).or_default().push(part);
+        }
+    }
+    for parts in edits.values_mut() {
+        parts.sort_unstable_by(|a, b| b.cmp(a));
+    }
+    edits
+}
+
 fn excess_audio<'a>(
     items: impl DoubleEndedIterator<Item = &'a ResponseItem> + ExactSizeIterator + Clone,
     durations: &FileAudioDurations,
@@ -225,10 +272,22 @@ impl AudioTrim {
         turn_start: u64,
     ) -> Option<Self> {
         let sampled = sampled_through(history.annotated_items());
-        let projected = excess_audio(
+        let projected = sampling_audio_edits(
             prompt.iter().map(|entry| &entry.item),
             &history.file_audio_durations,
             |i| required_for_turn(&prompt[i], turn_start, sampled),
+            |i| {
+                let entry = &prompt[i];
+                matches!(
+                    entry.item,
+                    ResponseItem::FunctionCallOutput { .. }
+                        | ResponseItem::CustomToolCallOutput { .. }
+                ) && entry
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.history_sequence)
+                    .is_some_and(|sequence| sequence <= sampled)
+            },
         );
         if projected.is_empty() {
             return None;
